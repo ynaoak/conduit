@@ -109,10 +109,10 @@ export function KeybindingsTab({
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   // Startup-only global activation, edited locally then saved + restarted
   const [hotkeyModifier, setHotkeyModifier] = useState(
-    config?.hotkey.modifier ?? "Alt",
+    config?.hotkey.modifier ?? "Shift",
   );
   const [hotkeyKey, setHotkeyKey] = useState(config?.hotkey.key ?? "Space");
-  const [doubleTap, setDoubleTap] = useState(config?.hotkey.double_tap ?? "Ctrl");
+  const [doubleTap, setDoubleTap] = useState(config?.hotkey.double_tap ?? "Shift");
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
