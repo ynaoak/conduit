@@ -167,18 +167,25 @@ impl Default for AppConfig {
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
+        Self::platform_default(cfg!(any(windows, target_os = "macos")))
+    }
+}
+
+impl HotkeyConfig {
+    /// Shift+Space and Shift-Shift on every platform: Shift sits in the
+    /// same place on Windows and Mac keyboards, and on a Mac the
+    /// alternatives are taken (Cmd+Space is Spotlight, Ctrl+Space switches
+    /// input sources, and Option+Space did not summon the launcher on a
+    /// real Mac). Whether a double-tap detector exists is a parameter, not a
+    /// `cfg!` inside, so tests on any host can check both answers.
+    fn platform_default(has_double_tap_detector: bool) -> Self {
         Self {
-            // Option+Space on macOS, Alt+Space elsewhere — the same physical
-            // chord, since Modifiers::ALT is Option there. It is the one free
-            // single-modifier combination on a Mac: Cmd+Space is Spotlight and
-            // Ctrl+Space switches input sources, which would be a daily
-            // collision for anyone typing Japanese.
-            modifier: "Alt".into(),
+            modifier: "Shift".into(),
             key: "Space".into(),
-            // The double-tap detector is Windows-only (see double_tap.rs), so
-            // asking for one anywhere else just produces a startup warning
-            // about a feature that cannot run.
-            double_tap: if cfg!(windows) { "Ctrl".into() } else { String::new() },
+            // Only Windows and macOS have a double-tap detector (see
+            // double_tap.rs); asking for one elsewhere just produces a
+            // startup warning about a feature that cannot run.
+            double_tap: if has_double_tap_detector { "Shift".into() } else { String::new() },
             double_tap_interval_ms: 350,
         }
     }
@@ -210,27 +217,20 @@ pub fn summon_label(hotkey: &HotkeyConfig) -> String {
 mod hotkey_tests {
     use super::*;
 
-    /// Only Windows has a double-tap detector; defaulting other platforms to
-    /// a key they cannot listen for produces a warning about a feature that
-    /// was never going to run.
     #[test]
-    fn double_tap_defaults_off_where_it_cannot_work() {
-        let defaults = HotkeyConfig::default();
-        if cfg!(windows) {
-            assert_eq!(defaults.double_tap, "Ctrl");
-        } else {
-            assert!(defaults.double_tap.is_empty(), "{:?}", defaults.double_tap);
-        }
+    fn defaults_are_shift_space_and_shift_double_tap() {
+        let with = HotkeyConfig::platform_default(true);
+        assert_eq!((with.modifier.as_str(), with.key.as_str()), ("Shift", "Space"));
+        assert_eq!(with.double_tap, "Shift");
+
+        let without = HotkeyConfig::platform_default(false);
+        assert_eq!((without.modifier.as_str(), without.key.as_str()), ("Shift", "Space"));
+        assert!(without.double_tap.is_empty(), "{:?}", without.double_tap);
     }
 
     #[test]
     fn the_summon_chord_is_named_in_platform_terms() {
-        let label = summon_label(&HotkeyConfig::default());
-        if cfg!(target_os = "macos") {
-            assert_eq!(label, "Option+Space");
-        } else {
-            assert_eq!(label, "Alt+Space");
-        }
+        assert_eq!(summon_label(&HotkeyConfig::default()), "Shift+Space");
     }
 
     #[test]
@@ -366,7 +366,7 @@ mod tests {
         // The default is platform-dependent; what this guards is that the
         // round trip returns it unchanged, not which value it happens to be.
         assert_eq!(parsed.hotkey.double_tap, HotkeyConfig::default().double_tap);
-        assert_eq!(parsed.hotkey.modifier, "Alt");
+        assert_eq!(parsed.hotkey.modifier, "Shift");
         // Nothing in `plugins.enabled` by default: the map is overrides,
         // and everything absent from it is on (see PluginsConfig).
         assert!(parsed.plugins.enabled.is_empty());

@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "0.3.1"
+version = "0.3.2"
 description = "A Raycast-style launcher for Windows"
 authors = ["yamadanaoaki"]
 license = "PolyForm-Noncommercial-1.0.0"

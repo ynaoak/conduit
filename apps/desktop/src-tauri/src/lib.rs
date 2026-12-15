@@ -175,7 +175,7 @@ pub fn run() {
             // Register global shortcut from config
             let hotkey_ok = hotkey::register_global_shortcut(&handle, &app_config.hotkey);
 
-            // Double-tap activation (default: Ctrl-Ctrl), Listary/CLaunch style
+            // Double-tap activation (default: Shift-Shift), Listary/CLaunch style
             if !app_config.hotkey.double_tap.is_empty() {
                 let installed = double_tap::install(
                     &handle,
@@ -187,14 +187,14 @@ pub fn run() {
                     // blaming the key name on a platform that has no detector
                     // at all sends the reader off to fix a setting that was
                     // already correct.
-                    if cfg!(windows) {
+                    if cfg!(any(windows, target_os = "macos")) {
                         eprintln!(
                             "Unknown double_tap key '{}'; use Ctrl / Alt / Shift / Win",
                             app_config.hotkey.double_tap
                         );
                     } else {
                         eprintln!(
-                            "Double-tap activation is Windows-only (no detector is built for \
+                            "Double-tap activation is Windows/macOS-only (no detector is built for \
                              this platform), so '{}' has no effect. Use the global hotkey \
                              instead: hotkey.modifier + hotkey.key in config.json, currently \
                              {}+{}.",

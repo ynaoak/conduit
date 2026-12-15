@@ -3,7 +3,56 @@
 //!
 //! The global-shortcut plugin cannot express a bare modifier tap, let alone a
 //! double tap, so on Windows we install a low-level keyboard hook
-//! (WH_KEYBOARD_LL) on a dedicated thread with its own message loop.
+//! (WH_KEYBOARD_LL) on a dedicated thread with its own message loop, and on
+//! macOS a listen-only CGEventTap on a thread with its own CFRunLoop. The
+//! macOS tap needs the user to allow conduit under
+//! System Settings > Privacy & Security > Input Monitoring.
+
+/// Platform-independent tap sequencing: a "tap" is a clean press+release of
+/// the target key with no other key in between; two taps within the
+/// interval fire. Kept free of OS types so it is testable on any host.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Default)]
+struct TapTracker {
+    held: bool,
+    pending: bool,
+    last_tap_ms: Option<u64>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl TapTracker {
+    fn target_down(&mut self) {
+        // A down while already held is key-repeat
+        if !self.held {
+            self.held = true;
+            self.pending = true;
+        }
+    }
+
+    /// Returns true when this release completes a double tap.
+    fn target_up(&mut self, now_ms: u64, interval_ms: u64) -> bool {
+        self.held = false;
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        match self.last_tap_ms {
+            Some(last) if now_ms.saturating_sub(last) <= interval_ms => {
+                self.last_tap_ms = None;
+                true
+            }
+            _ => {
+                self.last_tap_ms = Some(now_ms);
+                false
+            }
+        }
+    }
+
+    /// Any other key cancels the tap in flight and the sequence (Shift+A etc.)
+    fn other_down(&mut self) {
+        self.pending = false;
+        self.last_tap_ms = None;
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -114,7 +163,186 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use tauri::AppHandle;
+
+    use super::TapTracker;
+    use crate::window::toggle_launcher;
+
+    type CFMachPortRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CGEventRef = *mut c_void;
+    type CGEventTapProxy = *mut c_void;
+    type CGEventTapCallBack = extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
+
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: CFStringRef;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: isize,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRun();
+    }
+
+    struct Target {
+        /// Virtual key codes of the left and right key
+        codes: [i64; 2],
+        /// CGEventFlags bit that is set while either key is down
+        flag: u64,
+    }
+
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+    static TARGET: OnceLock<Target> = OnceLock::new();
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static TRACKER: Mutex<TapTracker> = Mutex::new(TapTracker {
+        held: false,
+        pending: false,
+        last_tap_ms: None,
+    });
+    static INTERVAL_MS: AtomicU64 = AtomicU64::new(350);
+    /// The tap, so the callback can re-enable it after a timeout
+    static TAP: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    extern "C" fn callback(
+        _proxy: CGEventTapProxy,
+        event_type: u32,
+        event: CGEventRef,
+        _user: *mut c_void,
+    ) -> CGEventRef {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let tap = TAP.load(Ordering::SeqCst) as CFMachPortRef;
+            if !tap.is_null() {
+                unsafe { CGEventTapEnable(tap, true) };
+            }
+            return event;
+        }
+        let Some(target) = TARGET.get() else { return event };
+        let Ok(mut tracker) = TRACKER.lock() else { return event };
+
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let fire = match event_type {
+            K_CG_EVENT_FLAGS_CHANGED if target.codes.contains(&keycode) => {
+                if unsafe { CGEventGetFlags(event) } & target.flag != 0 {
+                    tracker.target_down();
+                    false
+                } else {
+                    tracker.target_up(now_ms(), INTERVAL_MS.load(Ordering::Relaxed))
+                }
+            }
+            // Another modifier, or an ordinary key, interrupts the sequence
+            K_CG_EVENT_FLAGS_CHANGED | K_CG_EVENT_KEY_DOWN => {
+                tracker.other_down();
+                false
+            }
+            _ => false,
+        };
+        drop(tracker);
+
+        if fire {
+            if let Some(app) = APP.get() {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || toggle_launcher(&handle));
+            }
+        }
+        event
+    }
+
+    /// Install the double-tap tap. Returns false for unknown keys.
+    pub fn install(app: &AppHandle, key: &str, interval_ms: u64) -> bool {
+        // kVK_* codes from HIToolbox/Events.h, flags from CGEventTypes.h
+        let target = match key.to_lowercase().as_str() {
+            "shift" => Target { codes: [56, 60], flag: 0x0002_0000 },
+            "ctrl" | "control" => Target { codes: [59, 62], flag: 0x0004_0000 },
+            "alt" | "option" => Target { codes: [58, 61], flag: 0x0008_0000 },
+            "win" | "super" | "meta" | "cmd" | "command" => {
+                Target { codes: [55, 54], flag: 0x0010_0000 }
+            }
+            _ => return false,
+        };
+
+        let _ = APP.set(app.clone());
+        let _ = TARGET.set(target);
+        INTERVAL_MS.store(interval_ms.clamp(100, 2000), Ordering::Relaxed);
+
+        // Listening to other apps' keys needs Input Monitoring. This shows
+        // the system prompt the first time; the grant only takes effect on
+        // the next launch, so the tap below fails until then.
+        if !unsafe { CGPreflightListenEventAccess() } {
+            unsafe { CGRequestListenEventAccess() };
+        }
+
+        std::thread::spawn(|| unsafe {
+            let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
+            let tap = CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                mask,
+                callback,
+                std::ptr::null_mut(),
+            );
+            if tap.is_null() {
+                eprintln!(
+                    "Double-tap activation needs Input Monitoring permission: allow conduit in \
+                     System Settings > Privacy & Security > Input Monitoring, then restart it."
+                );
+                return;
+            }
+            TAP.store(tap as u64, Ordering::SeqCst);
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            CFRunLoopRun();
+        });
+        true
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use tauri::AppHandle;
 
@@ -124,3 +352,49 @@ mod imp {
 }
 
 pub use imp::install;
+
+#[cfg(test)]
+mod tests {
+    use super::TapTracker;
+
+    #[test]
+    fn two_clean_taps_within_the_interval_fire() {
+        let mut t = TapTracker::default();
+        t.target_down();
+        assert!(!t.target_up(0, 350));
+        t.target_down();
+        assert!(t.target_up(200, 350));
+    }
+
+    #[test]
+    fn a_slow_second_tap_starts_a_new_sequence() {
+        let mut t = TapTracker::default();
+        t.target_down();
+        assert!(!t.target_up(0, 350));
+        t.target_down();
+        assert!(!t.target_up(500, 350));
+        t.target_down();
+        assert!(t.target_up(700, 350));
+    }
+
+    #[test]
+    fn typing_with_the_key_held_is_not_a_tap() {
+        // Shift+A, Shift+B: each press is interrupted by a letter
+        let mut t = TapTracker::default();
+        t.target_down();
+        t.other_down();
+        assert!(!t.target_up(0, 350));
+        t.target_down();
+        t.other_down();
+        assert!(!t.target_up(100, 350));
+    }
+
+    #[test]
+    fn key_repeat_does_not_count_as_a_second_press() {
+        let mut t = TapTracker::default();
+        t.target_down();
+        t.target_down();
+        t.target_down();
+        assert!(!t.target_up(0, 350));
+    }
+}
