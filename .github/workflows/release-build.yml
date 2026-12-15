@@ -96,6 +96,20 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # `pnpm build` runs scripts/verification.mjs, the dev repo's on-device
+      # verification ledger check. Neither the script nor the ledger
+      # (docs/verification.md, docs/worknotes) is in the public export, so
+      # without this the build dies with MODULE_NOT_FOUND. The check guards
+      # the dev workflow; the Windows build in release-public.ps1 already ran
+      # it for this release.
+      - name: Stub the dev-only verification ledger check
+        shell: bash
+        run: |
+          if [ ! -f scripts/verification.mjs ]; then
+            mkdir -p scripts
+            echo '// dev-repo only: stubbed by release-build.yml' > scripts/verification.mjs
+          fi
+
       - name: Build (with updater artifacts)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
