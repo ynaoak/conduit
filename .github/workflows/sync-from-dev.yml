@@ -1,0 +1,141 @@
+# Brings the public repo's sources up to date with the private dev repo
+# between releases, without the Windows machine.
+#
+# Like release-build.yml this file runs on the PUBLIC repo (ynaoak/conduit):
+# it reaches the private dev repo with the RELEASE_TOKEN secret, exports the same
+# whitelist release-public.ps1 does (scripts/public-export-paths.txt in the
+# dev repo), and lands it on main through a PR. It never tags or creates a
+# release: a release still goes through release-public.ps1, because the
+# Windows installers are built and signed on the dev machine.
+#
+# RELEASE_TOKEN is a fine-grained token with Contents: read on conduit-dev
+# and Contents + Pull requests: read/write and Workflows: read/write on
+# conduit. The workflow scope is needed because the export includes
+# .github/workflows; GITHUB_TOKEN is refused any push that changes one.
+#
+# Start it from the Actions tab (Run workflow), with
+#   gh workflow run sync-from-dev.yml --repo ynaoak/conduit [-f ref=<dev ref>]
+# or with a repository_dispatch:
+#   gh api repos/ynaoak/conduit/dispatches -f event_type=sync-from-dev \
+#     [-F client_payload[ref]=<dev ref>]
+#
+# Third-party actions are pinned to a commit SHA, as in release-build.yml.
+
+name: sync from dev
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "conduit-dev branch, tag or full 40-character commit SHA to export"
+        required: true
+        default: main
+        type: string
+  repository_dispatch:
+    types: [sync-from-dev]
+
+permissions:
+  contents: read
+
+# Two syncs at once would race for the same main.
+concurrency:
+  group: sync-from-dev
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # The dev repo carries this file too (it is the source of the export);
+    # there it must do nothing.
+    if: github.repository == 'ynaoak/conduit'
+    runs-on: ubuntu-latest
+    env:
+      DEV_REPO: ynaoak/conduit-dev
+      DEV_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+    steps:
+      - name: Require RELEASE_TOKEN
+        env:
+          HAS_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::RELEASE_TOKEN secret is not set on this repo — add it under Settings > Secrets and variables > Actions (docs/release-and-distribution.md in the dev repo)."
+            exit 1
+          fi
+
+      - name: Check out conduit-dev
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.DEV_REPO }}
+          ref: ${{ env.DEV_REF }}
+          token: ${{ secrets.RELEASE_TOKEN }}
+          path: dev
+          persist-credentials: false
+
+      - name: Check out this repo
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          token: ${{ secrets.RELEASE_TOKEN }}
+          path: public
+
+      - name: Export the whitelisted sources
+        id: export
+        run: |
+          set -euo pipefail
+          list=dev/scripts/public-export-paths.txt
+          if [ ! -f "$list" ]; then
+            echo "::error::$list not found at $DEV_REF — that ref predates the shared whitelist"
+            exit 1
+          fi
+          # Same parsing as release-public.ps1: trim, drop blanks and comments.
+          mapfile -t paths < <(sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$list" | grep -v -e '^$' -e '^#')
+          if [ ${#paths[@]} -eq 0 ]; then
+            echo "::error::$list lists no paths"
+            exit 1
+          fi
+          printf 'exporting %s\n' "${paths[@]}"
+
+          mkdir export
+          # Tracked files only, exactly the whitelist.
+          git -C dev archive --format=tar HEAD -- "${paths[@]}" | tar -x -C export
+          cp dev/scripts/public-repo-readme.md export/README.md
+
+          sha=$(git -C dev rev-parse HEAD)
+          {
+            echo "sha=$sha"
+            echo "short=${sha:0:7}"
+            echo "version=$(jq -r .version dev/package.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open and merge the sync PR
+        working-directory: public
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          SHA: ${{ steps.export.outputs.sha }}
+          SHORT: ${{ steps.export.outputs.short }}
+          VERSION: ${{ steps.export.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="sync/dev-$SHORT-$GITHUB_RUN_ID"
+          git checkout -b "$branch"
+          # Replace the whole tree, so files dropped from the whitelist (or
+          # deleted in dev) disappear here too, as release-public.ps1 does.
+          git rm -rf -q .
+          cp -a ../export/. .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "main already matches conduit-dev@$SHORT — nothing to sync"
+            echo "### Already in sync with conduit-dev@$SHORT (v$VERSION)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git diff --cached --stat | tail -n 30
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Sync v$VERSION sources (from conduit-dev@$SHA)"
+          git push -u origin "$branch"
+
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Sync v$VERSION sources from conduit-dev@$SHORT" \
+            --body "Whitelisted sources exported from conduit-dev@$SHA (version $VERSION) by the sync-from-dev workflow. No tag or release is created.")
+          gh pr merge "$url" --merge --delete-branch
+          echo "### Synced conduit-dev@$SHORT (v$VERSION): $url" >> "$GITHUB_STEP_SUMMARY"
